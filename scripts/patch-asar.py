@@ -934,10 +934,26 @@ def launch_app(exe_path):
 
     经 `explorer.exe` 拉起：本脚本通常是提权跑的，直接 Popen 会让应用继承管理员令牌；
     资源管理器代启才是普通用户权限（deploy.ps1 早先也是这么做的）。
+
+    优先走同目录的 `start-workbuddy.cmd`：它会为本次启动设置
+    WORKBUDDY_ENABLE_LOCAL_HARNESS_SESSION_TRANSPORT=0 / WORKBUDDY_CLI_PREWARM_POOL_SIZE=1，
+    让 5.12.3+ 走 CLI worker 链路（默认 daemon Harness 不写本地 trace）。
+    explorer 代启会丢掉当前进程的环境变量，所以只能靠这个 launcher 传递。
     """
     import subprocess
     exe_path = os.path.abspath(exe_path)
     if os.name == "nt":
+        launcher = os.path.join(os.path.dirname(os.path.abspath(__file__)), "start-workbuddy.cmd")
+        if os.path.isfile(launcher):
+            # explorer 不转发 cmd 参数：exe 路径写到与 launcher 约定好的公共位置
+            try:
+                with open(os.path.join(os.environ.get("PUBLIC", r"C:\Users\Public"),
+                                       "wb-launch.args"), "w", encoding="ascii") as fh:
+                    fh.write(exe_path)
+                subprocess.Popen(["explorer.exe", launcher], close_fds=True)
+                return
+            except OSError:
+                pass
         subprocess.Popen(["explorer.exe", exe_path], close_fds=True)
     else:
         subprocess.Popen([exe_path], cwd=os.path.dirname(exe_path), close_fds=True)

@@ -876,7 +876,22 @@ function Start-WorkBuddyIfClosed($profiles) {
             $running += $exe
             continue
         }
-        Start-Process -FilePath "explorer.exe" -ArgumentList ('"{0}"' -f $exe)
+        # 统一走 start-workbuddy.cmd：它会给本次启动的进程设
+        # WORKBUDDY_ENABLE_LOCAL_HARNESS_SESSION_TRANSPORT=0 / WORKBUDDY_CLI_PREWARM_POOL_SIZE=1，
+        # 让 5.12.3 回到 CLI worker 链路（默认 daemon Harness 不写本地 trace）。
+        # 仍用 explorer 拉起：脚本末尾可能处于管理员上下文，explorer 会回到桌面用户；
+        # explorer 不转发 cmd 参数，所以 exe 路径先写到 %PUBLIC%\wb-launch.args。
+        $launcher = Join-Path $ScriptRoot "start-workbuddy.cmd"
+        if (Test-Path -LiteralPath $launcher) {
+            try {
+                Set-Content -LiteralPath (Join-Path $env:PUBLIC "wb-launch.args") -Value $exe -Encoding ASCII -ErrorAction Stop
+                Start-Process -FilePath "explorer.exe" -ArgumentList ('"{0}"' -f $launcher)
+            } catch {
+                Start-Process -FilePath "explorer.exe" -ArgumentList ('"{0}"' -f $exe)
+            }
+        } else {
+            Start-Process -FilePath "explorer.exe" -ArgumentList ('"{0}"' -f $exe)
+        }
         Write-Host ("App started: {0}" -f $exe) -ForegroundColor Green
         $started += $exe
     }

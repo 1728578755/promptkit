@@ -2,6 +2,21 @@
 
 本文件记录 PromptKit 公开版的内容变化。提示词是会被逐字节比较的资产，所以每个版本都写明"改了什么位置"，而不只写"优化了提示词"。
 
+## v1.3.21 — 2026-12-05
+
+主题：**自动拉起固定走 CLI worker 链路**，让 5.12.3+ 部署完即有本地 trace。
+
+- 新增 `scripts/start-workbuddy.cmd`：启动前设置
+  `WORKBUDDY_ENABLE_LOCAL_HARNESS_SESSION_TRANSPORT=0` +
+  `WORKBUDDY_CLI_PREWARM_POOL_SIZE=1`，只作用于本次启动的进程，不写用户环境/注册表。
+- `scripts/deploy.ps1` 的 `Start-WorkBuddyIfClosed`：经 `explorer.exe` 拉起
+  `start-workbuddy.cmd`（保持桌面用户权限）；explorer 不转发 cmd 参数，所以 exe 路径
+  先写到 `%PUBLIC%\wb-launch.args` 再由 launcher 读取。
+- `scripts/patch-asar.py` 的 `launch_app`：同一 launcher（`--no-launch` 仍可关闭）。
+- `scripts/release-manifest.js`：把 launcher 列入同步清单与"一键全量必需"。
+- 实测：关闭 WorkBuddy → `deploy.ps1 -NoInstall -SkipAsarPatch -SkipCliPatch` 自动拉起后
+  `WorkBuddy-app.exe --prewarm` worker 出现；新会话产生 trace，doctor **EFFECTIVE**。
+
 ## v1.3.20 — 2026-12-05
 
 主题：**WorkBuddy CN 5.12.3（versioned layout）重新适配**。升级后所有层被原版覆盖，
