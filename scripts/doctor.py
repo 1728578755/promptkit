@@ -132,6 +132,30 @@ def _norm_path(p):
     return os.path.normcase(os.path.abspath(p)).rstrip("\\/")
 
 
+def config_version(cfg):
+    """<cfg>\\app\\renderer-version.json 的版本号（5.12.3 起主机进程会写这份）。
+
+    进程路径读不到（高完整性进程）时，用它和安装的 versions\\<ver> 对齐来判断
+    "当前在用哪一套"。读不到就返回空串，绝不影响其它判据。
+    """
+    try:
+        with open(os.path.join(cfg, "app", "renderer-version.json"),
+                  encoding="utf-8", errors="replace") as fh:
+            data = json.load(fh)
+        ver = data.get("version") if isinstance(data, dict) else ""
+        return str(ver or "").strip()
+    except Exception:
+        return ""
+
+
+def install_layout_version(root):
+    """安装根是 versioned layout 时返回版本目录名（5.12.3），否则空串。"""
+    parts = os.path.normpath(root).split(os.sep)
+    if len(parts) >= 2 and parts[-2].lower() == "versions":
+        return parts[-1]
+    return ""
+
+
 # scopeKey 里记的是"技能来源"路径，真实形态例如
 #   D:\\Program Files\\WorkBuddyAI\\resources\\app.asar.unpacked\\resources\\plugins\\workbuddy-builtin\\skills
 # 也可能出现 node_modules 布局：
@@ -512,8 +536,13 @@ def layer_process(procs, root_mtimes):
         rows.append({"where": "    %s pid=%d (%s)" % (p["name"], p["pid"], kind),
                      "state": state, "detail": "%s  %s" % (p["started"], note)})
     if not rows:
-        rows.append({"where": "进程", "state": SKIP,
-                     "detail": "运行中的进程不属于本次检查的安装"})
+        detail = "运行中的进程不属于本次检查的安装"
+        try:
+            if any(not (p.get("path") or "").strip() for p in procs):
+                detail = "进程路径不可读（高完整性），按配置版本归属；见结论区"
+        except Exception:
+            pass
+        rows.append({"where": "进程", "state": SKIP, "detail": detail})
     return rows, stale
 
 
@@ -621,6 +650,32 @@ def _count_mark(raw, needle):
     return n
 
 
+PAYLOAD_REF_RE = re.compile(r"^__WBTPREF1__:([0-9a-f]{16,128}):(\d+)$", re.IGNORECASE)
+
+
+def _resolve_trace_payload(path, raw):
+    """5.12.3+ 把 toolInput 外置成 `__WBTPREF1__:<sha>:<len>`，正文写进
+    `<trace 目录>/payloads/<sha>`。不读回来，计数恒为 0，会把"没看到请求"
+    误判成"请求干净"——必须先还原正文；读不到就原样返回，由上层按 TRUNCATED 处理。
+    """
+    m = PAYLOAD_REF_RE.match((raw or "").strip())
+    if not m:
+        return raw
+    ref = os.path.join(os.path.dirname(path), "payloads", m.group(1))
+    try:
+        with open(ref, encoding="utf-8", errors="replace") as fh:
+            body = fh.read()
+    except OSError:
+        return raw
+    try:
+        decoded = json.loads(body)
+        if isinstance(decoded, str):
+            return decoded
+    except Exception:
+        pass
+    return body
+
+
 def _trace_candidates(path, mtime):
     """从一份 trace 里取 **最后一轮** generation span。
 
@@ -643,8 +698,9 @@ def _trace_candidates(path, mtime):
                 raw = span.get("toolInput")
                 if not isinstance(raw, str) or not raw:
                     continue
-                if (span.get("name") or "").lower() != "generation":
+                if (span.get("name") or "").lower().split("(")[0].strip() != "generation":
                     continue
+                raw = _resolve_trace_payload(path, raw)
                 if "<refusal_policy>" in raw:
                     strict = raw
                 else:
@@ -736,16 +792,19 @@ def layer_trace(trace, chunk_mtime):
                          "detail": "count=%d（早于补丁的旧请求，不计入失败）" % n})
         return rows, "older", []
     # 截断时 messages 不知道：不准按首轮放行（B3），一次性上下文额度一律 0。
-    first_turn = (not truncated) and isinstance(trace["messages"], int) \
-        and trace["messages"] <= 2
+    # 5.12.3 起 trace 记录**整段会话**（最后一条 generation 带历史），首轮注入的
+    # user-context / user_info / connector-status 会随历史出现 1 次——这是首轮设计，
+    # 不是每轮重注。额度固定为 1；若每轮重注，多轮 trace 里必然 >1，仍会被抓到。
+    truncated = truncated or not isinstance(trace["messages"], int)
+    first_turn = (not truncated) and trace["messages"] <= 2
     for k, n in trace["marks"].items():
-        limit = 0 if k in MUST_ZERO else (1 if first_turn else 0)
+        limit = 0 if truncated or k in MUST_ZERO else 1
         ok = n <= limit
         if not ok:
             dirty.append("%s=%d" % (k, n))
         rows.append({"where": "    %-26s" % k, "state": PASS if ok else FAIL,
                      "detail": "count=%d (limit %d%s)%s"
-                               % (n, limit, "，首轮" if limit else "",
+                               % (n, limit, "，首轮" if first_turn and limit else "",
                                   "（截断，未完整验证）" if truncated else "")})
     for k, n in trace["blocks"].items():
         if n:
@@ -773,6 +832,16 @@ def decide(roots, active, failing, global_problems, warnings, unproven, cfgs=Non
         cfgs=None 表示"调用方没提供这项信息"（老调用点/单测），此时不据此判失败。
     """
     failing = {r: p for r, p in failing.items() if p}
+    # B：未在使用的安装不得一票否决。active 能确定时，只有 active 里的"未证明"
+    # 才阻止 EFFECTIVE；其余降级为 WARN 提示（与 failing 的 hard/soft 规则一致）。
+    unproven = list(unproven)
+    if active and unproven:
+        def _unproven_owner(u):
+            return u.rsplit(": ", 1)[0].strip()
+        soft_unproven = [u for u in unproven if _unproven_owner(u) not in active]
+        unproven = [u for u in unproven if _unproven_owner(u) in active]
+        if soft_unproven:
+            warnings.extend("未在使用的安装无法证明（WARN）：%s" % u for u in soft_unproven)
     empty_problems = []
     if not roots:
         empty_problems.append("本机没有找到任何 WorkBuddy 安装")
@@ -1027,6 +1096,19 @@ def main():
         for r in roots:
             if path.startswith(r.lower().rstrip("\\") + "\\"):
                 active.add(r)
+    if not active and procs:
+        # 进程是更高完整性级别时 ExecutablePath 读不到（实测 WorkBuddy-app.exe 全空）。
+        # 退一步用版本对齐：配置目录 app\renderer-version.json 的版本 == 安装的
+        # versions\<ver>，且两者本来就是配对关系 → 就是在用这套。
+        unreadable = [p for p in procs if not (p.get("path") or "").strip()]
+        if unreadable:
+            for r in roots:
+                ver = install_layout_version(r)
+                if not ver:
+                    continue
+                for cfg, owner in cfg_owner.items():
+                    if owner and _norm_path(owner) == _norm_path(r) and config_version(cfg) == ver:
+                        active.add(r)
     if not active and per_install and len(per_install) == 1 and len(roots) == 1:
         # 只有一套安装时不存在"拿哪套当当前"的歧义
         active.add(roots[0])

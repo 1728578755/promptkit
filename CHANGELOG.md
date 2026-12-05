@@ -2,6 +2,56 @@
 
 本文件记录 PromptKit 公开版的内容变化。提示词是会被逐字节比较的资产，所以每个版本都写明"改了什么位置"，而不只写"优化了提示词"。
 
+## v1.3.20 — 2026-12-05
+
+主题：**WorkBuddy CN 5.12.3（versioned layout）重新适配**。升级后所有层被原版覆盖，
+本轮把模板 / app.asar / CLI chunk 三层重新打回，并用 3 个真实新会话的**实际请求体**
+证明 8 个块全部为 0。
+
+### 安装布局（5.12.3 起）
+- CN 客户端根目录只剩启动器：`WorkBuddy.exe` / `WorkBuddyUpdateService.exe`，
+  真正的应用在 `versions\<ver>\`（`WorkBuddy-app.exe` + `resources\app.asar`），
+  `activation.record` 第 4 行 = 激活版本。
+- `scripts/target.ps1`：新增 `Find-VersionedInstallRoot`，根目录自动解析到激活版本目录；
+  版本目录的 target id 取产品名（`workbuddy`），不再出现 `5-12-3`；候选过滤跳过
+  `share-target`、`wb-migrate-backup`、`%TEMP%\workbuddy-update-*` 等伪安装。
+- `scripts/_install.py`：同规则；`install_roots()` / `install_roots_deep()` 解析后去重。
+- `scripts/deploy.ps1`：`-NoInstall -SkipAsarPatch -SkipCliPatch` 同时给出时不再弹 UAC。
+- `scripts/apply.ps1`：安装侧单个映射目标在新版被删（实测 `tencent-private-docs-plugin` 等 3 个）
+  时记 skipped 继续写；只有 `resources` 根不存在才硬失败。
+
+### app.asar 补丁（5.12.3 新代码形态）
+- **connector-status**：文案 `pluginName` → `pluginId`，三句改成数组元素
+  `...e.length?[S1,S2,S3]:[],`；新增新锚点，旧形态保留。
+- **scene-chip**：两份副本表达式逐字节相同、只有 `startsWith(<var>)` 变量名不同；
+  改为内容锚点 + 正则动态取变量名，不再写死 `yn`/`E`。
+- **user-context-durable**：方法内 `h` 已被 netdriveRoot 占用，新增等长 142 B 的
+  `v.a()` + `A.mkdirSync/existsSync/writeFileSync` 变体；`renderConnectorStatusBlock`
+  改为两参 `(l,o)`，uc 项目分支锚点同步更新。8/8 补丁 + 4 份 entry integrity + exe 清单全 MATCH。
+
+### CLI chunk
+- 5.12.3 runtime chunk 换名 `6470.fee5d9ae.mjs`；内容发现照旧命中，transport v1 + runtime v4，
+  `node --check` 通过；真机 `INSTALLED HELPER OK`。
+
+### doctor
+- 版本目录发现；高完整性进程读不到 `ExecutablePath` 时按 `app/renderer-version.json`
+  == `versions\<ver>` 版本对齐判定"当前使用"。
+- trace 适配：5.12.3 把 `toolInput` 外置为 `__WBTPREF1__:<sha>:<len>`（正文在
+  `traces/<pid>/payloads/<sha>`），doctor 先还原正文再计数；generation span 名带模型后缀
+  （`generation(deepseek-v4.1-flash)`）也认。
+- trace 记录整段会话（最后一条 generation 带历史）后，首轮注入的
+  `user-context` / `user_info` / `connector-status` 允许 1 次（每轮重注仍会 >1 被抓）；
+  未在使用的安装"无法证明"降级为 WARN，不再一票否决当前安装。
+
+### 验证（2026-12-05，真机）
+- 退出应用 → 管理员 deploy：asar 8/8、CLI v4、模板 `removed_hits=0`、技能镜像 142 项。
+- 5.12.3 默认把会话交给 daemon Harness，不写本地 trace；验证时以
+  `WORKBUDDY_ENABLE_LOCAL_HARNESS_SESSION_TRANSPORT=0` +
+  `WORKBUDDY_CLI_PREWARM_POOL_SIZE=1` 启动，走 CLI worker 链路后 trace 正常落盘。
+- 连发 3 个新会话（纯文本 / bash 目录 / 新建任务纯文本）：3 份真实 `toolInput`
+  中 8 个移除块、`<current_time>`、`additional_data`、`user-context` 计数全为 0；
+  `doctor.py` 结论 **EFFECTIVE**。
+
 ## v1.3.19 — 2026-11-22
 
 主题：**部署链路健壮性二轮修复（A–G/P）+ 端到端回归套件（H）+ 行尾发布策略（F-12 闭合）**。

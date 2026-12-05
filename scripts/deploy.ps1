@@ -155,7 +155,10 @@ elseif ($Pull) { $action = "pull" }
 # deploy writes the install mirror and the CLI chunk under Program Files, so it needs the
 # same elevation as asar / cli-patch; otherwise `-Target x` without -Elevate silently
 # degrades to cache-only. -DryRun writes nothing and must never prompt.
-$needsAdmin = ((($action -eq "deploy") -or ($action -eq "asar") -or ($action -eq "asar-restore") -or ($action -eq "cli-patch")) -and (-not $DryRun))
+# -NoInstall -SkipAsarPatch -SkipCliPatch 三件都关时 deploy 只写用户缓存（不需要管理员），
+# 否则每次纯缓存刷新都会平白弹一次 UAC。
+$writesInstall = -not ($NoInstall -and $SkipAsarPatch -and $SkipCliPatch)
+$needsAdmin = ((($action -eq "deploy") -and $writesInstall) -or ($action -eq "asar") -or ($action -eq "asar-restore") -or ($action -eq "cli-patch")) -and (-not $DryRun)
 if (($Elevate -or $needsAdmin) -and -not $isAdmin) {
     $fwd = @()
     foreach ($k in @($PSBoundParameters.Keys)) {

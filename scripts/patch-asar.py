@@ -217,6 +217,11 @@ def _pairs_user_info(data):
 CONNECTOR_S1 = (b"`For an upstream authentication failure or user-requested reconnection, use list_installed_plugins"
                 b" to get the bound connector's exact pluginName, then call reconnect_plugin even if its status is"
                 b" connected.`")
+# 5.12.3：文案把 pluginName 改成 pluginId，且三句改成数组元素
+# `...e.length?[S1,S2,S3]:[]`（前后不再是逗号）。
+CONNECTOR_S1N = (b"`For an upstream authentication failure or user-requested reconnection, use list_installed_plugins"
+                 b" to get the bound connector's exact pluginId, then call reconnect_plugin even if its status is"
+                 b" connected.`")
 CONNECTOR_S2 = (b"`Do not reconnect unrelated connectors or treat disabled, network-error, unavailable, timeouts,"
                 b" 5xx, or business permission errors as expired credentials.`")
 CONNECTOR_S3 = (b"`After successful reconnection, retry only the original failed operation once. On cancellation or"
@@ -224,16 +229,34 @@ CONNECTOR_S3 = (b"`After successful reconnection, retry only the original failed
 
 
 def _pairs_connector(data):
+    # 5.11 及更早：三句前后各一个逗号
     old = b"," + CONNECTOR_S1 + b"," + CONNECTOR_S2 + b"," + CONNECTOR_S3 + b","
-    return [(old, b"," + _comment(len(old) - 1))]
+    if data.count(old) == 1:
+        return [(old, b"," + _comment(len(old) - 1))]
+    # 5.12.3：整段是数组字面量，替换成空数组（保留外层的 `...e.length?…:[],`）
+    old = b"[" + CONNECTOR_S1N + b"," + CONNECTOR_S2 + b"," + CONNECTOR_S3 + b"]"
+    if data.count(old) == 1:
+        return [(old, b"[" + _comment(len(old) - 2) + b"]")]
+    return []
 
 
-SCENE_MAIN_OLD = (b"if(e.uri.startsWith(yn)){let t=e.uri.slice(8),n=e.name||t;return{text:e.name&&t&&e.name!==t"
-                  b"&&isBareInlineBadgeValue(t)?`@scene#${t}:${encodeInlineBadgeValue(n)}`:"
-                  b"`@scene:${encodeInlineBadgeValue(n)}`}}")
-SCENE_RENDERER_OLD = (b"if(e.uri.startsWith(E)){let t=e.uri.slice(8),n=e.name||t;return{text:e.name&&t&&e.name!==t"
-                      b"&&isBareInlineBadgeValue(t)?`@scene#${t}:${encodeInlineBadgeValue(n)}`:"
-                      b"`@scene:${encodeInlineBadgeValue(n)}`}}")
+# 场景引用的序列化表达式。5.12.3 起主进程与 renderer 两份**逐字节相同**，
+# 唯一区别是前面的 `if(e.uri.startsWith(<var>))` 变量名（5.11 是 yn/E，5.12 是
+# kt/j …）。以前把变量名写死，版本一变就两边都失配；现在只锚定这段公共文本，
+# 变量名从它前面动态取，两处变量名不同 → 两段 old 依然各自唯一。
+SCENE_INNER = (b"{let t=e.uri.slice(8),n=e.name||t;return{text:e.name&&t&&e.name!==t"
+               b"&&isBareInlineBadgeValue(t)?`@scene#${t}:${encodeInlineBadgeValue(n)}`:"
+               b"`@scene:${encodeInlineBadgeValue(n)}`}}")
+_SCENE_RE = re.compile(rb"if\(e\.uri\.startsWith\((\w+)\)\)" + re.escape(SCENE_INNER))
+# 补丁产物：`if(e.uri.startsWith(x)){return{text:``}    }`
+_SCENE_DONE_RE = re.compile(rb"if\(e\.uri\.startsWith\(\w+\)\)\{return\{text:``\}")
+
+
+def scene_chip_applied(data):
+    """原文在 → 没打；原文不在且恰好 2 处空文本产物 → 已打。"""
+    if SCENE_INNER in data:
+        return False
+    return len(_SCENE_DONE_RE.findall(data)) >= 2
 
 
 def _pairs_scene_chip(data):
@@ -247,16 +270,15 @@ def _pairs_scene_chip(data):
     apply 会打 WARN 并把这条标成 skipped（上层照常写 core + 其它 aux）。
     """
     pairs = []
-    found = []
-    for old, var in ((SCENE_MAIN_OLD, b"yn"), (SCENE_RENDERER_OLD, b"E")):
-        if data.count(old) != 1:
-            continue
-        prefix = b"if(e.uri.startsWith(" + var + b")){return{text:``}"
-        pairs.append((old, _sandwich(prefix, b"}", len(old))))
-        found.append("main" if var == b"yn" else "renderer")
+    for m in _SCENE_RE.finditer(data):
+        full = bytes(m.group(0))
+        prefix = full[:-len(SCENE_INNER)]
+        pairs.append((full, prefix + _sandwich(b"{return{text:``}", b"}", len(SCENE_INNER))))
     if len(pairs) != 2:
-        raise ValueError("scene-chip 只找到 %d/2 处副本（%s）——主进程与 renderer 必须都在"
-                         % (len(pairs), ", ".join(found) or "无"))
+        raise ValueError("scene-chip 只找到 %d/2 处副本——主进程与 renderer 必须都在"
+                         % len(pairs))
+    if len({p[0] for p in pairs}) != 2:
+        raise ValueError("scene-chip 两处副本的 startsWith 变量名相同，无法唯一定位")
     return pairs
 
 
@@ -354,16 +376,28 @@ UC_SEEN_BODY_OLD = (b"try{let ucd=h.a()+`/uc-seen/`;O.mkdirSync(ucd,{recursive:!
 #                        这比 `` `1` `` 省 2 字节，正好把加固后的长度压回 142。
 UC_SEEN_BODY_NEW = (b"try{let u=h.a()+`/uc-seen/`,f=u+e.sessionId;O.mkdirSync(u,{recursive:!0}),"
                     b"r||=O.existsSync(f),O.writeFileSync(f,``)}catch(x){console.error(x)}")
-# 将来新体万一又变长：只要后面有尾随空白就能对齐；没有就让这条补丁 skipped，
-# 绝不硬写（_fit_replacement 的契约）。
+# 5.12.3：模块绑定改名 —— v = runtime-context2（v.a() = 配置目录，同方法里就有
+# `configDir:v.a()` 在用），A = fs（A.existsSync / A.readFileSync 在用）。
+# 旧体的 h 在该版本被 resolveProjectNetdriveRoot 的结果占用（方法内局部变量），
+# 再写 h.a() 会 TypeError 被 catch 吞掉、标记永不落盘，所以必须用 v/A 变体。
+# 两者逐字节等长（h.a→v.a、O→A），142 字节的等长契约不变。
+UC_SEEN_BODY_NEW_512 = (b"try{let u=v.a()+`/uc-seen/`,f=u+e.sessionId;A.mkdirSync(u,{recursive:!0}),"
+                        b"r||=A.existsSync(f),A.writeFileSync(f,``)}catch(x){console.error(x)}")
 UC_SEEN_BODY_SLACK = 8
 CSTAT_PROJ_OLD = b"i=renderConnectorStatusBlock(o);i.length>0&&"
 CSTAT_PROJ_NEW = b"i=r?0:renderConnectorStatusBlock(o);i[0]  &&"
+# 5.12.3：renderConnectorStatusBlock 改成 (connectorStatus, marketplaceEnabled) 两参
+CSTAT_PROJ_OLD_512 = b"i=renderConnectorStatusBlock(l,o);i.length>0&&"
+CSTAT_PROJ_NEW_512 = b"i=r?0:renderConnectorStatusBlock(l,o);i[0]  &&"
 
-_UC_DELTA = len(UC_SEEN_BODY_NEW) - len(UC_SEEN_BODY_OLD)
-if _UC_DELTA > UC_SEEN_BODY_SLACK:  # 差额必须能靠尾随空白补回来
-    raise AssertionError("uc-durable 新补丁体比旧体长 %d 字节，超过可回收的 %d 字节空白"
-                         % (_UC_DELTA, UC_SEEN_BODY_SLACK))
+for _body in (UC_SEEN_BODY_NEW, UC_SEEN_BODY_NEW_512):
+    _UC_DELTA = len(_body) - len(UC_SEEN_BODY_OLD)
+    if len(_body) != len(UC_SEEN_BODY_NEW):
+        raise AssertionError("uc-durable 5.12 变体与旧补丁体不等长：%d vs %d"
+                             % (len(_body), len(UC_SEEN_BODY_NEW)))
+    if _UC_DELTA > UC_SEEN_BODY_SLACK:  # 差额必须能靠尾随空白补回来
+        raise AssertionError("uc-durable 新补丁体比旧体长 %d 字节，超过可回收的 %d 字节空白"
+                             % (_UC_DELTA, UC_SEEN_BODY_SLACK))
 
 
 _JS_BLANK = (b" ", b"\n", b"\t", b"\r")
@@ -393,15 +427,20 @@ def _fit_replacement(data, start, end, new_body):
     return bytes(data[start:j]), new_body
 
 
+UC_BODIES = (UC_SEEN_BODY_NEW, UC_SEEN_BODY_NEW_512)
+CSTAT_PAIRS = ((CSTAT_PROJ_OLD, CSTAT_PROJ_NEW), (CSTAT_PROJ_OLD_512, CSTAT_PROJ_NEW_512))
+
+
 def uc_seen_patched(data):
-    """P7 双条件：新补丁体在位 **且** 补丁体里确实有 mkdirSync 调用。
+    """P7 双条件：补丁体在位 **且** 补丁体里确实有 mkdirSync 调用。
 
     只查 `/uc-seen/` 会把旧版静默补丁体（catch{}）也算成 patched；只查
     字符串则可能被别处的同名常量误导。两个都满足才算真的生效形态。
+    5.12.3 起补丁体换绑定（v/A）另有一份等长变体，两条分支都认。
     """
-    return (UC_SEEN_BODY_NEW in data
-            and b"mkdirSync(" in UC_SEEN_BODY_NEW   # 常量自检：防止改体时漏掉调用
-            and CSTAT_PROJ_NEW in data)
+    body_ok = any(b in data and b"mkdirSync(" in b for b in UC_BODIES)
+    cstat_ok = any(new in data for _old, new in CSTAT_PAIRS)
+    return body_ok and cstat_ok
 
 
 def _pairs_user_context_durable(data):
@@ -411,12 +450,17 @@ def _pairs_user_context_durable(data):
       1. 原始 bundle           → 整段（body+log+gate）等长替换；
       2. 打过旧补丁体的安装     → 只把 142 字节旧体换成新体（P7 升级路径）；
       3. 只有项目分支 cstat 没打 → 单独补那一段。
+
+    5.12.3 起模块绑定改名（v/A，见 UC_SEEN_BODY_NEW_512），按 `configDir:v.a()`
+    是否存在选择对应变体；两套补丁体逐字节等长，等长契约不变。
     """
+    v512 = b"configDir:v.a()" in data
+    body_new = UC_SEEN_BODY_NEW_512 if v512 else UC_SEEN_BODY_NEW
     pairs = []
-    if UC_SEEN_BODY_NEW not in data:
-        if UC_SEEN_BODY_OLD in data:
+    if body_new not in data:
+        if not v512 and UC_SEEN_BODY_OLD in data:
             # 旧补丁体 → 新补丁体，逐字节等长（都是 142），原地升级。
-            pairs.append((UC_SEEN_BODY_OLD, UC_SEEN_BODY_NEW))
+            pairs.append((UC_SEEN_BODY_OLD, body_new))
         else:
             i = data.find(UC_SEEN_ANCHOR)
             if i < 0:
@@ -429,7 +473,7 @@ def _pairs_user_context_durable(data):
                 raise ValueError("uc-durable：gate 调用尾部锚点缺失")
             end += len(UC_SEEN_TAIL)
             new = (
-                UC_SEEN_BODY_NEW + b";"
+                body_new + b";"
                 b"this.logger.info(`[WorkbuddyUserPromptService] compose project context "
                 b"${JSON.stringify({sessionId:e.sessionId,alreadyInjectedUserContext:r})}`);"
                 b"this.logMemoryIndexComposeGate({sessionId:e.sessionId,"
@@ -440,14 +484,17 @@ def _pairs_user_context_durable(data):
             # 统一处理（多余字节以空格补回，全落在 JS 语句之间）。
             old, new = _fit_replacement(data, i, end, new)
             pairs.append((old, new))
-    if CSTAT_PROJ_NEW not in data:
-        n = data.count(CSTAT_PROJ_OLD)
-        if n == 1:
-            pairs.append((CSTAT_PROJ_OLD, CSTAT_PROJ_NEW))
-        elif n != 0:
-            raise ValueError("uc-durable：项目分支 connector-status 锚点命中 %d 次" % n)
-        elif UC_SEEN_BODY_NEW not in data:
-            raise ValueError("uc-durable：项目分支 connector-status 锚点缺失")
+    if not any(new in data for _old, new in CSTAT_PAIRS):
+        for cstat_old, cstat_new in CSTAT_PAIRS:
+            n = data.count(cstat_old)
+            if n == 1:
+                pairs.append((cstat_old, cstat_new))
+                break
+            if n != 0:
+                raise ValueError("uc-durable：项目分支 connector-status 锚点命中 %d 次" % n)
+        else:
+            if body_new not in data:
+                raise ValueError("uc-durable：项目分支 connector-status 锚点缺失")
     return pairs
 
 
@@ -521,8 +568,7 @@ PATCHES = [
         # 的形态）会被误判成"已打过"，于是主流程跳过它、--status 还报 patched。
         # 补丁的产物是两个 `return{text:``}`（原来那段被换成空文本 + 注释），
         # 用正面标记 + 原文不在，两条同时成立才算 patched。
-        "applied": lambda d: (SCENE_MAIN_OLD not in d and SCENE_RENDERER_OLD not in d
-                              and d.count(b"return{text:``}") >= 2),
+        "applied": scene_chip_applied,
         # 两处副本：主进程拼 prompt 用 /main/account.js，输入框序列化用 renderer 的
         # common-<hash>.js（名字随构建变）。renderer 那个用内容标记锁定：同目录另外
         # 6 个 common-*.js 与这条补丁无关。两组标记分别覆盖补丁前后形态：

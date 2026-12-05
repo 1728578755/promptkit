@@ -67,6 +67,47 @@ function Test-TargetInstallRoot([string]$path, [string]$exeName) {
     return $false
 }
 
+# 5.12.3 起 CN 客户端改成 versioned layout：根目录只剩启动器
+# （WorkBuddy.exe / WorkBuddyUpdateService.exe），真正的应用在
+#   <root>\versions\<ver>\WorkBuddy-app.exe
+#   <root>\versions\<ver>\resources\app.asar(.unpacked)
+# activation.record 第 4 行是当前激活版本；没有记录/记录失效就取最新版本目录。
+# 根目录本身没有 resources\app.asar，必须解析到版本目录，否则 apply/doctor 全对不上。
+function Find-VersionedInstallRoot([string]$path) {
+    if ([string]::IsNullOrWhiteSpace($path)) { return $path }
+    if ([IO.File]::Exists((Join-Path $path "resources\app.asar"))) { return $path }   # 旧平铺布局
+    $versions = Join-Path $path "versions"
+    if (-not [IO.Directory]::Exists($versions)) { return $path }
+    $candidates = New-Object System.Collections.Generic.List[string]
+    $active = ""
+    $rec = Join-Path $path "activation.record"
+    if ([IO.File]::Exists($rec)) {
+        try {
+            $lines = @(Get-Content -LiteralPath $rec -Encoding UTF8 -TotalCount 8 -ErrorAction Stop)
+            if ($lines.Count -ge 4) { $active = ([string]$lines[3]).Trim() }
+        } catch { }
+    }
+    if ($active) { $candidates.Add((Join-Path $versions $active)) }
+    try {
+        Get-ChildItem -LiteralPath $versions -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -notlike "*update*" -and $_.Name -notlike ".*" } |
+            Sort-Object Name -Descending |
+            ForEach-Object { $candidates.Add($_.FullName) }
+    } catch { }
+    foreach ($c in $candidates) {
+        if ($c -and [IO.File]::Exists((Join-Path $c "resources\app.asar"))) { return $c }
+    }
+    return $path
+}
+
+# 安装根是不是「<...>\versions\<ver>」这种版本目录（target id 不能叫 5-12-3）。
+function Test-VersionDir([string]$path) {
+    if ([string]::IsNullOrWhiteSpace($path)) { return $false }
+    $leaf = Split-Path -Leaf $path
+    if ($leaf -notmatch '^\d+(\.\d+)+$') { return $false }
+    return ((Split-Path -Leaf (Split-Path $path -Parent)) -ieq "versions")
+}
+
 # 扫描出来的目录必须真的像 WorkBuddy：只靠 resources\app.asar 会把别家 Electron 应用也收进来。
 # 判据与 _install.py 的 _looks_like_workbuddy() 对齐：目录名 / WorkBuddy*.exe / product.json。
 function Test-LooksLikeWorkBuddy([string]$path) {
@@ -86,6 +127,11 @@ function Test-LooksLikeWorkBuddy([string]$path) {
 
 function Get-TargetId([string]$installPath, [string]$exeName) {
     $leaf = if ($installPath) { Split-Path -Leaf $installPath } else { "" }
+    if (Test-VersionDir $installPath) {
+        # versions\5.12.3 → 用启动器根目录名当产品名（WorkBuddy），别让 target 叫 5-12-3
+        $rootLeaf = Split-Path -Leaf (Split-Path (Split-Path $installPath -Parent) -Parent)
+        if ($rootLeaf) { $leaf = $rootLeaf }
+    }
     if (-not $leaf -and $exeName) { $leaf = [IO.Path]::GetFileNameWithoutExtension($exeName) }
     $id = ($leaf -replace '[^A-Za-z0-9]+', '-').Trim('-').ToLowerInvariant()
     if (-not $id) { $id = "workbuddy" }
@@ -287,6 +333,15 @@ function Get-InstallCandidates {
         # 这里逐条兜住：坏掉的候选跳过，不影响其它安装。
         try { $full = [IO.Path]::GetFullPath($c.Trim().Trim('"')) } catch { continue }
         if (-not $full) { continue }
+        # 更新器暂存目录（%LOCALAPPDATA%\Temp\workbuddy-update-*）不是安装：里面也有
+        # WorkBuddy*.exe，收进来会变成一个永远打不上的假目标。
+        if ($full -match '(?i)\\[Tt]emp\\workbuddy-update') { continue }
+        if ((Split-Path -Leaf $full) -like "workbuddy-update*") { continue }
+        # versioned layout：根目录 → 解析到 versions\<激活版本>
+        $full = Find-VersionedInstallRoot $full
+        # 真安装根必须有 resources\：share-target（WorkBuddyShareTarget.exe）、
+        # versions\（版本容器）、.wb-migrate-backup 都会因为 WorkBuddy*.exe 误入候选。
+        if (-not [IO.Directory]::Exists((Join-Path $full "resources"))) { continue }
         if ($seen.ContainsKey($full.ToLowerInvariant())) { continue }
         $seen[$full.ToLowerInvariant()] = $true
         $exe = Get-TargetExeName $full
@@ -340,7 +395,7 @@ function Get-InstallRootFromScopeString([string]$value) {
     # 只有盘符路径才可能是安装根（排除 skill 名、插件 id、空串之类的元素）
     if ($s -notmatch '^[A-Za-z]:\\') { return "" }
     $m = [regex]::Match($s, '^(.*?)\\resources\\app\.asar\.unpacked(\\|$)')
-    if ($m.Success -and $m.Groups[1].Value) { return $m.Groups[1].Value.TrimEnd('\') }
+    if ($m.Success -and $m.Groups[1].Value) { return (Find-VersionedInstallRoot ($m.Groups[1].Value.TrimEnd('\'))) }
     return ""
 }
 
@@ -406,9 +461,9 @@ function Get-InstallPathFromDataDir {
         try {
             $raw = Get-Content -LiteralPath $settings -Raw -Encoding UTF8
             $m = [regex]::Match($raw, '([A-Za-z]:\\\\[^"]*?)\\\\resources\\\\app\.asar\.unpacked')
-            if ($m.Success) { return ($m.Groups[1].Value -replace '\\\\', '\') }
+            if ($m.Success) { return (Find-VersionedInstallRoot ($m.Groups[1].Value -replace '\\\\', '\')) }
             $m = [regex]::Match($raw, '([A-Za-z]:\\[^"]*?)\\resources\\app\.asar\.unpacked')
-            if ($m.Success) { return $m.Groups[1].Value }
+            if ($m.Success) { return (Find-VersionedInstallRoot $m.Groups[1].Value) }
         } catch { }
     }
     return ""
@@ -442,10 +497,12 @@ function Get-DataFolderName([string]$installPath) {
 #   3) 没有配对时由 Get-DefaultConfigDir 退回 <USERPROFILE>\.<id>（安装目录叶名推导，兜底）
 function Get-PairedConfigDir([string]$installPath) {
     if ([string]::IsNullOrWhiteSpace($installPath)) { return "" }
-    $target = $installPath.TrimEnd('\')
+    # 两边都先解析 versioned layout：数据目录登记的是 versions\<ver>，而调用方
+    # 可能传的是启动器根（或反之）。
+    $target = (Find-VersionedInstallRoot $installPath.TrimEnd('\')).TrimEnd('\')
     foreach ($dir in @(Get-DataDirCandidates)) {
         $paired = Get-InstallPathFromDataDir $dir
-        if ($paired -and $paired.TrimEnd('\') -ieq $target) { return $dir }
+        if ($paired -and (Find-VersionedInstallRoot $paired.TrimEnd('\')).TrimEnd('\') -ieq $target) { return $dir }
     }
     $folder = Get-DataFolderName $installPath
     if ($folder) {

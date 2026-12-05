@@ -150,16 +150,58 @@ def _uniq(paths):
     return out
 
 
+def versioned_root(root):
+    """把 5.12.3+ CN 的 versioned layout 解析到"当前激活的版本目录"。
+
+    升级后 <root>\\WorkBuddy.exe 只是启动器，真正的应用在
+    <root>\\versions\\<ver>\\（WorkBuddy-app.exe + resources\\app.asar）。
+    版本取自 activation.record 第 4 行（实测 `WB-ACTIVATION-1 / 1 / healthy /
+    5.12.3 / - / 0`）；解析不到就取最新的版本目录。旧平铺布局原样返回。
+    """
+    if not root:
+        return root
+    if os.path.isfile(os.path.join(root, "resources", "app.asar")):
+        return root
+    versions = os.path.join(root, "versions")
+    if not os.path.isdir(versions):
+        return root
+    active = ""
+    try:
+        with open(os.path.join(root, "activation.record"),
+                  encoding="utf-8", errors="replace") as fh:
+            lines = [ln.strip() for ln in fh.read().splitlines()]
+        if len(lines) >= 4:
+            active = lines[3]
+    except OSError:
+        pass
+    cands = []
+    if active:
+        cands.append(os.path.join(versions, active))
+    try:
+        for name in sorted(os.listdir(versions), reverse=True):
+            p = os.path.join(versions, name)
+            if (os.path.isdir(p) and not name.startswith(".")
+                    and "update" not in name.lower()):
+                cands.append(p)
+    except OSError:
+        pass
+    for cand in cands:
+        if os.path.isfile(os.path.join(cand, "resources", "app.asar")):
+            return cand
+    return root
+
+
 def install_roots():
     """Every installation root we can name without guessing.
 
     Pins come first and are taken as written; registry hits are filtered down to
     folders that actually contain a ``WorkBuddy*.exe`` (other Electron apps also
-    ship ``resources\\app.asar``).
+    ship ``resources\\app.asar``). 5.12.3+ versioned layouts resolve to the
+    active ``versions\\<ver>`` directory.
     """
     pinned = _uniq(_pins())
     found = _uniq([r for r in _uniq(_registry_installs()) if _is_workbuddy(r)])
-    return _uniq(pinned + found)
+    return _uniq([versioned_root(r) for r in pinned + found])
 
 
 def _first(rels):
@@ -362,8 +404,11 @@ def install_roots_deep():
     found.extend(_scan_roots())
     out = []
     for root in _uniq(found):
+        root = versioned_root(root)
         if not os.path.isfile(os.path.join(root, "resources", "app.asar")):
             continue
         if _looks_like_workbuddy(root):
             out.append(root)
-    return out
+    # 解析后再去重：注册表给的是根目录，进程给的可能是 versions\<ver>，
+    # 解析后是同一套安装，不能让 doctor 把它列两遍。
+    return _uniq(out)

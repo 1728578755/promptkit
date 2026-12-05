@@ -726,7 +726,13 @@ foreach ($mapping in $mappings) {
         if ($grandParent -and (Test-Path -LiteralPath $grandParent)) { $canCreate = $true }
     }
     if (-not $installExists -and $cacheTargets.Count -eq 0 -and -not $canCreate -and -not $NoInstall) {
-        throw "Target file not found and its directory does not exist: $targetFull"
+        # 版本升级后安装侧插件会增删（5.12.3 去掉了 tencent-private-docs-plugin 等），
+        # 单个映射目标不见了不是错误：记入 skipped，继续写仍然存在的文件。
+        # 只有连 resources 根都不存在（= 指错了安装目录）才硬失败。
+        if (-not (Test-Path -LiteralPath $resourceRoot)) {
+            throw "Install resources not found: $resourceRoot (wrong install path?)"
+        }
+        $skipped += $mapping.Target
     }
     if (-not $installExists -and -not $canCreate -and -not $NoInstall) {
         $skipped += $mapping.Target
